@@ -169,6 +169,10 @@ require (
 )
 
 replace (
+	// local fork: format tc handles/classids with %x, matching iproute2 parsing,
+	// otherwise more than 6 filter tc rules on one device fails with
+	// "Specified class not found"
+	github.com/chaos-mesh/chaos-mesh => ./third_party/chaos-mesh
 	// github.com/chaos-mesh/chaos-mesh require /api/v1alpha1 v0.0.0, but v0.0.0 can not be found, so use replace here
 	github.com/chaos-mesh/chaos-mesh/api => github.com/chaos-mesh/chaos-mesh/api v0.0.0-20220717162241-8644a0680800
 	google.golang.org/grpc => google.golang.org/grpc v1.33.2

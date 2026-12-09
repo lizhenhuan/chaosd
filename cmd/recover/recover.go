@@ -16,6 +16,7 @@ package recover
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/fx"
@@ -24,12 +25,14 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/chaos-mesh/chaosd/cmd/server"
+	"github.com/chaos-mesh/chaosd/pkg/core"
 	"github.com/chaos-mesh/chaosd/pkg/server/chaosd"
 	"github.com/chaos-mesh/chaosd/pkg/utils"
 )
 
 type recoverCommand struct {
 	uid string
+	all bool
 }
 
 func NewRecoverCommand() *cobra.Command {
@@ -44,26 +47,60 @@ func NewRecoverCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "recover UID",
 		Short:             "Recover a chaos experiment",
-		Args:              cobra.MinimumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeUid,
 		Run: func(cmd *cobra.Command, args []string) {
-			if len(args) == 0 {
-				utils.ExitWithMsg(utils.ExitBadArgs, "UID is required")
+			if !options.all {
+				if len(args) == 0 {
+					utils.ExitWithMsg(utils.ExitBadArgs, "UID is required unless --all is specified")
+				}
+				options.uid = args[0]
+			} else if len(args) > 0 {
+				utils.ExitWithMsg(utils.ExitBadArgs, "UID can not be specified together with --all")
 			}
-			options.uid = args[0]
 			utils.FxNewAppWithoutLog(dep, fx.Invoke(recoverCommandF)).Run()
 		},
 	}
+	cmd.Flags().BoolVar(&options.all, "all", false, "recover all active chaos experiments on this host")
+
 	return cmd
 }
 
 func recoverCommandF(chaos *chaosd.Server, options *recoverCommand) {
-	err := chaos.RecoverAttack(options.uid)
+	if !options.all {
+		err := chaos.RecoverAttack(options.uid)
+		if err != nil {
+			utils.ExitWithError(utils.ExitError, err)
+		}
+
+		utils.NormalExit(fmt.Sprintf("Recover %s successfully", options.uid))
+		return
+	}
+
+	exps, err := chaos.Search(&core.SearchCommand{All: true})
 	if err != nil {
 		utils.ExitWithError(utils.ExitError, err)
 	}
 
-	utils.NormalExit(fmt.Sprintf("Recover %s successfully", options.uid))
+	recovered, failed := 0, 0
+	for _, exp := range exps {
+		if exp.Status != core.Success && exp.Status != core.Scheduled {
+			continue
+		}
+
+		if err := chaos.RecoverAttack(exp.Uid); err != nil {
+			fmt.Fprintf(os.Stderr, "Recover %s failed: %v\n", exp.Uid, err)
+			failed++
+			continue
+		}
+		fmt.Printf("Recover %s successfully\n", exp.Uid)
+		recovered++
+	}
+
+	if failed > 0 {
+		utils.ExitWithError(utils.ExitError, fmt.Errorf("%d experiment(s) failed to recover", failed))
+	}
+	utils.NormalExit(fmt.Sprintf("Recovered %d experiment(s) successfully", recovered))
 }
 
 func completeUid(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {

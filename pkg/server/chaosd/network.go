@@ -23,7 +23,9 @@ import (
 	"io/ioutil"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -170,35 +172,70 @@ func (s *Server) applyIptables(attack *core.NetworkCommand, ipset, uid string) e
 	return nil
 }
 
-func (s *Server) applyTC(attack *core.NetworkCommand, ipset string, uid string) error {
-	tcRules, err := s.tcRule.FindByDevice(context.Background(), attack.Device)
+func (s *Server) removeStaleTCRules(tcRules []*core.TCRule) ([]*core.TCRule, error) {
+	existingIPSets, err := listExistingIPSets()
 	if err != nil {
-		return perrors.WithStack(err)
+		// Do not drop any rule when the kernel state cannot be inspected.
+		log.Warn("failed to list ipset, skip stale tc rule cleanup", zap.Error(err))
+		return tcRules, nil
 	}
 
-	tcs, err := core.TCRuleList(tcRules).ToTCs()
-	if err != nil {
-		return perrors.WithStack(err)
-	}
-
-	var newTC *pb.Tc
-	if attack.NeedApplyTC() {
-		newTC, err = attack.ToTC(ipset)
-		if err != nil {
-			return perrors.WithStack(err)
+	validRules := make([]*core.TCRule, 0, len(tcRules))
+	for _, rule := range tcRules {
+		if rule.IPSet == "" {
+			validRules = append(validRules, rule)
+			continue
 		}
 
-		tcs = append(tcs, newTC)
+		if _, ok := existingIPSets[rule.IPSet]; ok {
+			validRules = append(validRules, rule)
+			continue
+		}
+
+		log.Warn("drop stale tc rule whose ipset does not exist",
+			zap.String("device", rule.Device),
+			zap.String("ipset", rule.IPSet),
+			zap.String("experiment", rule.Experiment))
+
+		if err := s.tcRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
+		if err := s.iptablesRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
+		if err := s.ipsetRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
 	}
 
-	if _, err := s.svr.SetTcs(context.Background(), &pb.TcsRequest{Tcs: tcs, EnterNS: false}); err != nil {
-		return perrors.WithStack(err)
+	return validRules, nil
+}
+
+// listExistingIPSets returns the names of the ipsets created in the kernel.
+func listExistingIPSets() (map[string]struct{}, error) {
+	cmd := exec.Command("ipset", "list", "-n") // #nosec G204
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, perrors.WithStack(err)
 	}
 
-	if !attack.NeedApplyTC() {
-		return nil
+	sets := make(map[string]struct{})
+	for _, line := range strings.Split(string(output), "\n") {
+		name := strings.TrimSpace(line)
+		if len(name) > 0 {
+			sets[name] = struct{}{}
+		}
 	}
 
+	return sets, nil
+}
+
+// maxFilterTcRules is the maximum number of tc rules with ipset on a single
+// device. chaos-mesh creates a prio qdisc with 3+len(filterTc) bands, and the
+// kernel allows at most 16 bands, so at most 13 filter rules are supported.
+const maxFilterTcRules = 13
+
+func tcParameterOf(attack *core.NetworkCommand) (*core.TcParameter, error) {
 	tc := &core.TcParameter{
 		Device: attack.Device,
 	}
@@ -233,7 +270,155 @@ func (s *Server) applyTC(attack *core.NetworkCommand, ipset string, uid string) 
 			Minburst: attack.Minburst,
 		}
 	default:
-		return perrors.Errorf("network %s attack not supported", attack.Action)
+		return nil, perrors.Errorf("network %s attack not supported", attack.Action)
+	}
+
+	return tc, nil
+}
+
+// ipsetCidrs returns the sorted, comma-separated cidrs of the ipsets that
+// belong to the given experiment.
+func (s *Server) ipsetCidrs(experiment string) (string, error) {
+	rules, err := s.ipsetRule.FindByExperiment(context.Background(), experiment)
+	if err != nil {
+		return "", perrors.WithStack(err)
+	}
+
+	cidrs := make([]string, 0)
+	for _, rule := range rules {
+		if len(rule.Cidrs) == 0 {
+			continue
+		}
+		cidrs = append(cidrs, strings.Split(rule.Cidrs, ",")...)
+	}
+	sort.Strings(cidrs)
+
+	return strings.Join(cidrs, ","), nil
+}
+
+// dropDuplicateTCRules removes existing tc rules that are identical to the
+// rule about to be created (same device, same parameters, same target cidrs).
+// Without this, running the same attack repeatedly keeps stacking netem rules,
+// which both multiplies the injected latency and eventually exhausts the
+// limited number of prio bands.
+func (s *Server) dropDuplicateTCRules(attack *core.NetworkCommand, newTC *pb.Tc, uid string, tcRules []*core.TCRule) ([]*core.TCRule, error) {
+	expected, err := tcParameterOf(attack)
+	if err != nil {
+		return nil, perrors.WithStack(err)
+	}
+
+	newTCType := pb.Tc_Type_name[int32(newTC.Type)]
+
+	newCidrs := ""
+	if attack.NeedApplyIPSet() {
+		newCidrs, err = s.ipsetCidrs(uid)
+		if err != nil {
+			return nil, perrors.WithStack(err)
+		}
+	}
+
+	kept := make([]*core.TCRule, 0, len(tcRules))
+	for _, rule := range tcRules {
+		if rule.Experiment == uid ||
+			rule.Type != newTCType ||
+			rule.Protocal != newTC.Protocol ||
+			rule.SourcePort != newTC.SourcePort ||
+			rule.EgressPort != newTC.EgressPort {
+			kept = append(kept, rule)
+			continue
+		}
+
+		var existing core.TcParameter
+		if err := json.Unmarshal([]byte(rule.TC), &existing); err != nil ||
+			!reflect.DeepEqual(existing, *expected) {
+			kept = append(kept, rule)
+			continue
+		}
+
+		existingCidrs := ""
+		if len(rule.IPSet) > 0 {
+			existingCidrs, err = s.ipsetCidrs(rule.Experiment)
+			if err != nil {
+				return nil, perrors.WithStack(err)
+			}
+		}
+		if existingCidrs != newCidrs {
+			kept = append(kept, rule)
+			continue
+		}
+
+		log.Warn("drop duplicated tc rule",
+			zap.String("device", rule.Device),
+			zap.String("experiment", rule.Experiment))
+
+		if err := s.tcRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
+		if err := s.iptablesRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
+		if err := s.ipsetRule.DeleteByExperiment(context.Background(), rule.Experiment); err != nil {
+			return nil, perrors.WithStack(err)
+		}
+	}
+
+	return kept, nil
+}
+
+func (s *Server) applyTC(attack *core.NetworkCommand, ipset string, uid string) error {
+	tcRules, err := s.tcRule.FindByDevice(context.Background(), attack.Device)
+	if err != nil {
+		return perrors.WithStack(err)
+	}
+
+	tcRules, err = s.removeStaleTCRules(tcRules)
+	if err != nil {
+		return perrors.WithStack(err)
+	}
+
+	var newTC *pb.Tc
+	if attack.NeedApplyTC() {
+		newTC, err = attack.ToTC(ipset)
+		if err != nil {
+			return perrors.WithStack(err)
+		}
+
+		tcRules, err = s.dropDuplicateTCRules(attack, newTC, uid, tcRules)
+		if err != nil {
+			return perrors.WithStack(err)
+		}
+	}
+
+	tcs, err := core.TCRuleList(tcRules).ToTCs()
+	if err != nil {
+		return perrors.WithStack(err)
+	}
+
+	if newTC != nil {
+		tcs = append(tcs, newTC)
+	}
+
+	filterCount := 0
+	for _, tc := range tcs {
+		if len(tc.Ipset) > 0 {
+			filterCount++
+		}
+	}
+	if filterCount > maxFilterTcRules {
+		return perrors.Errorf("too many network rules with ipset on device %s: %d (max %d), recover old experiments with `chaosd attack recover <uid>` first", attack.Device, filterCount, maxFilterTcRules)
+	}
+
+	if _, err := s.svr.SetTcs(context.Background(), &pb.TcsRequest{Tcs: tcs, EnterNS: false}); err != nil {
+		return perrors.WithStack(err)
+	}
+
+	if !attack.NeedApplyTC() {
+		return nil
+	}
+
+	tc, err := tcParameterOf(attack)
+	if err != nil {
+		return perrors.WithStack(err)
 	}
 
 	tcString, err := json.Marshal(tc)
@@ -443,6 +628,14 @@ func (s *Server) recoverTC(uid string, device string) error {
 	}
 
 	tcRules, err := s.tcRule.FindByDevice(context.Background(), device)
+	if err != nil {
+		return perrors.WithStack(err)
+	}
+
+	tcRules, err = s.removeStaleTCRules(tcRules)
+	if err != nil {
+		return perrors.WithStack(err)
+	}
 
 	tcs, err := core.TCRuleList(tcRules).ToTCs()
 	if err != nil {

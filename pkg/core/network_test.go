@@ -154,3 +154,24 @@ func TestPatitionChain(t *testing.T) {
 		}
 	})
 }
+
+func TestTCRuleToTCRestoresDevice(t *testing.T) {
+	rule := &TCRule{
+		Device: "team0",
+		Type:   pb.Tc_NETEM.String(),
+		TC:     `{"delay":{"latency":"2ms","jitter":"0ms","correlation":"0"}}`,
+		IPSet:  "chaos-0000000000000000",
+	}
+
+	tc, err := rule.ToTC()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if tc.Device != "team0" {
+		t.Fatalf("device not restored. expected: team0, actual: %q", tc.Device)
+	}
+	if tc.Ipset != rule.IPSet {
+		t.Fatalf("ipset not restored. expected: %s, actual: %s", rule.IPSet, tc.Ipset)
+	}
+}
